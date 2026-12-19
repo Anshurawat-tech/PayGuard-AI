@@ -51,6 +51,21 @@ class AlertUpdate(BaseModel):
     reviewed_by: str = "Analyst"
     review_comment: str = ""
 
+class RiskSettings(BaseModel):
+    medium_threshold: float = Field(ge=0, le=1)
+    high_threshold: float = Field(ge=0, le=1)
+
+class FeedbackInput(BaseModel):
+    prediction_id: int = Field(gt=0)
+    actual_result: str = Field(pattern="^(fraud|legitimate)$")
+    is_prediction_correct: bool
+    feedback_comment: str = ""
+
+def _risk_thresholds():
+    with connect() as db:
+        values = {r["setting_key"]: float(r["setting_value"]) for r in db.execute("SELECT setting_key,setting_value FROM system_settings")}
+    return values.get("medium_threshold", .31), values.get("high_threshold", .71)
+
 def _model(name):
     path = MODEL_DIR / name
     return joblib.load(path) if path.exists() else None
@@ -63,7 +78,8 @@ def predict(tx: dict):
         # A transparent rule-based fallback keeps the API usable before model training.
         score = -4.0 + .00006 * tx.get("transaction_amount", 0) + 1.0 * bool(tx.get("is_new_device")) + 1.1 * bool(tx.get("is_new_location")) + .55 * tx.get("previous_failed_count", 0) + 2 * tx.get("ip_risk_score", 0) + .8 * bool(tx.get("is_international"))
         probability = 1 / (1 + __import__("math").exp(-score))
-    level = "High" if probability >= .71 else "Medium" if probability >= .31 else "Low"
+    medium_threshold, high_threshold = _risk_thresholds()
+    level = "High" if probability >= high_threshold else "Medium" if probability >= medium_threshold else "Low"
     action = "Manual review" if level == "High" else "Temporarily hold" if level == "Medium" else "Allow"
     anomaly = score_anomaly(tx)
     reasons = explain_prediction(tx, probability)
@@ -98,9 +114,14 @@ def detect_anomaly(payload: TransactionInput):
     tx=payload.model_dump(); score=score_anomaly(tx)
     return {"anomaly_score": round(score,4), "is_anomalous": score >= .65}
 @app.get("/api/transactions")
-def transactions(limit: int=Query(100, ge=1, le=1000), offset: int=Query(0, ge=0), status: str|None=None):
-    query="SELECT * FROM transactions"; args=[]
-    if status: query += " WHERE transaction_status=?"; args.append(status)
+def transactions(limit: int=Query(100, ge=1, le=1000), offset: int=Query(0, ge=0), status: str|None=None, payment_method: str|None=None, search: str|None=None):
+    clauses=[]; args=[]
+    if status: clauses.append("transaction_status=?"); args.append(status)
+    if payment_method: clauses.append("payment_method=?"); args.append(payment_method)
+    if search:
+        clauses.append("(transaction_id LIKE ? OR user_id LIKE ? OR location LIKE ?)")
+        args.extend([f"%{search}%"] * 3)
+    query="SELECT * FROM transactions" + (" WHERE " + " AND ".join(clauses) if clauses else "")
     query += " ORDER BY created_at DESC LIMIT ? OFFSET ?"; args.extend([limit,offset])
     with connect() as db: return [dict(r) for r in db.execute(query,args).fetchall()]
 @app.get("/api/transactions/{transaction_id}")
@@ -162,3 +183,42 @@ def download_transactions_report():
 
 @app.get("/api/payment-method-comparison")
 def payment_method_comparison(): return payment_success_rate()
+
+@app.get("/api/device-risk")
+def device_risk():
+    with connect() as db:
+        rows=db.execute("SELECT device_type,COUNT(*) total,SUM(transaction_status='failed') failed,ROUND(100.0*SUM(transaction_status='failed')/COUNT(*),2) failure_rate,SUM(is_fraud) fraud_count FROM transactions GROUP BY device_type ORDER BY total DESC").fetchall()
+    return [dict(x) for x in rows]
+
+@app.get("/api/location-risk")
+def location_risk():
+    with connect() as db:
+        rows=db.execute("SELECT location,COUNT(*) total,SUM(is_fraud) fraud_count,ROUND(100.0*SUM(is_fraud)/COUNT(*),2) fraud_rate FROM transactions GROUP BY location ORDER BY fraud_count DESC").fetchall()
+    return [dict(x) for x in rows]
+
+@app.get("/api/settings/risk-thresholds")
+def get_risk_thresholds():
+    medium, high = _risk_thresholds()
+    return {"medium_threshold": medium, "high_threshold": high}
+
+@app.put("/api/settings/risk-thresholds")
+def update_risk_thresholds(payload: RiskSettings):
+    if payload.medium_threshold >= payload.high_threshold:
+        raise HTTPException(422, "Medium threshold must be lower than high threshold")
+    with connect() as db:
+        db.executemany("INSERT INTO system_settings(setting_key,setting_value) VALUES(?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", [("medium_threshold", str(payload.medium_threshold)), ("high_threshold", str(payload.high_threshold))])
+    return get_risk_thresholds()
+
+@app.post("/api/feedback")
+def record_feedback(payload: FeedbackInput):
+    with connect() as db:
+        if not db.execute("SELECT 1 FROM predictions WHERE prediction_id=?", (payload.prediction_id,)).fetchone():
+            raise HTTPException(404, "Prediction not found")
+        cur=db.execute("INSERT INTO prediction_feedback(prediction_id,actual_result,is_prediction_correct,feedback_comment) VALUES(?,?,?,?)", (payload.prediction_id,payload.actual_result,int(payload.is_prediction_correct),payload.feedback_comment))
+        return dict(db.execute("SELECT * FROM prediction_feedback WHERE feedback_id=?", (cur.lastrowid,)).fetchone())
+
+@app.get("/api/feedback/summary")
+def feedback_summary():
+    with connect() as db:
+        row=db.execute("SELECT COUNT(*) total, COALESCE(SUM(is_prediction_correct),0) correct FROM prediction_feedback").fetchone()
+    return {"reviewed_predictions":row["total"],"correct_predictions":row["correct"],"accuracy_percent":round(100*row["correct"]/row["total"],2) if row["total"] else None}

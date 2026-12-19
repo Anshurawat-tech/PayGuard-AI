@@ -9,7 +9,8 @@
 - Isolation Forest anomaly scorer with a transparent heuristic fallback
 - Explainable risk signals, recommendation of allow / temporary hold / manual review
 - FastAPI endpoints for predictions, transactions, dashboard summaries, failure breakdowns, and analyst alerts (`backend/`)
-- Streamlit merchant dashboard (`frontend/app.py`)
+- Streamlit merchant and risk-analyst console with overview, transaction explorer, risk checker, alert review, analytics, CSV reports, and configurable risk bands (`frontend/app.py`)
+- Analyst prediction feedback and model-agreement summary APIs
 - Pytest coverage for basic data and API behavior
 
 The API works immediately with deterministic rule-based prediction fallbacks. Train the models to switch the fraud and success endpoints to their fitted Random Forest pipelines. Prediction scores from the generated data are for demonstrating software behavior only; they are not validated for real payment decisions.
@@ -56,6 +57,9 @@ The generator writes `data/raw_transactions.csv`. Model artifacts are saved unde
 - `GET /api/transactions`, `GET /api/transactions/{transaction_id}`, `POST /api/transactions`
 - `GET /api/dashboard-summary`, `GET /api/fraud-trends`, `GET /api/payment-success-rate`, `GET /api/failure-reasons`
 - `GET /api/alerts`, `PATCH /api/alerts/{alert_id}`
+- `GET /api/device-risk`, `GET /api/location-risk`
+- `GET /api/settings/risk-thresholds`, `PUT /api/settings/risk-thresholds`
+- `POST /api/feedback`, `GET /api/feedback/summary`
 - `GET /api/reports/transactions.csv`
 
 Example request:
