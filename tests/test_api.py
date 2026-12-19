@@ -28,3 +28,18 @@ def test_prediction_is_saved_as_investigable_transaction():
     assert detail.status_code==200
     assert detail.json()["predictions"]
     assert client.get("/api/reports/transactions.csv").headers["content-type"].startswith("text/csv")
+
+def test_risk_settings_and_analyst_feedback():
+    settings=client.get("/api/settings/risk-thresholds").json()
+    assert settings["medium_threshold"] < settings["high_threshold"]
+    assert client.put("/api/settings/risk-thresholds",json={"medium_threshold":0.8,"high_threshold":0.7}).status_code==422
+    prediction=client.post("/api/predict-fraud",json={"transaction_amount":45000,"is_new_device":True,"previous_failed_count":4}).json()
+    detail=client.get(f"/api/transactions/{prediction['transaction_id']}").json()
+    prediction_id=detail["predictions"][0]["prediction_id"]
+    feedback=client.post("/api/feedback",json={"prediction_id":prediction_id,"actual_result":"fraud","is_prediction_correct":True})
+    assert feedback.status_code==200
+    assert client.get("/api/feedback/summary").json()["reviewed_predictions"] > 0
+
+def test_analytics_dimensions():
+    assert client.get("/api/device-risk").status_code==200
+    assert client.get("/api/location-risk").status_code==200
