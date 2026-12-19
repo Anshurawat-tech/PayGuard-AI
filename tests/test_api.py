@@ -1,6 +1,16 @@
 from fastapi.testclient import TestClient
+import uuid
 from backend.main import app
-client=TestClient(app)
+
+public=TestClient(app)
+def _token(email,password):
+    response=public.post("/api/auth/login",json={"email":email,"password":password})
+    assert response.status_code==200, response.text
+    return response.json()["access_token"]
+
+client=TestClient(app,headers={"Authorization":f"Bearer {_token('analyst@demo.payguard.local','demo-analyst')}"})
+admin=TestClient(app,headers={"Authorization":f"Bearer {_token('admin@demo.payguard.local','demo-admin')}"})
+merchant=TestClient(app,headers={"Authorization":f"Bearer {_token('merchant@demo.payguard.local','demo-merchant')}"})
 
 def test_health_and_summary():
     assert client.get("/api/health").status_code==200
@@ -11,7 +21,8 @@ def test_predict_fraud_contract():
     assert response.status_code==200
     result=response.json()
     assert 0 <= result["fraud_probability"] <= 1
-    assert result["risk_level"] in {"Low","Medium","High"}
+    assert 0 <= result["risk_score"] <= 1
+    assert result["risk_level"] == "High"
     assert result["recommended_action"] in {"Allow","Temporarily hold","Manual review"}
     assert result["reasons"]
 
@@ -28,11 +39,13 @@ def test_prediction_is_saved_as_investigable_transaction():
     assert detail.status_code==200
     assert detail.json()["predictions"]
     assert client.get("/api/reports/transactions.csv").headers["content-type"].startswith("text/csv")
+    pdf=client.get("/api/reports/summary.pdf")
+    assert pdf.status_code==200 and pdf.content.startswith(b"%PDF")
 
 def test_risk_settings_and_analyst_feedback():
-    settings=client.get("/api/settings/risk-thresholds").json()
+    settings=admin.get("/api/settings/risk-thresholds").json()
     assert settings["medium_threshold"] < settings["high_threshold"]
-    assert client.put("/api/settings/risk-thresholds",json={"medium_threshold":0.8,"high_threshold":0.7}).status_code==422
+    assert admin.put("/api/settings/risk-thresholds",json={"medium_threshold":0.8,"high_threshold":0.7}).status_code==422
     prediction=client.post("/api/predict-fraud",json={"transaction_amount":45000,"is_new_device":True,"previous_failed_count":4}).json()
     detail=client.get(f"/api/transactions/{prediction['transaction_id']}").json()
     prediction_id=detail["predictions"][0]["prediction_id"]
@@ -43,3 +56,25 @@ def test_risk_settings_and_analyst_feedback():
 def test_analytics_dimensions():
     assert client.get("/api/device-risk").status_code==200
     assert client.get("/api/location-risk").status_code==200
+    assert "signals" in client.get("/api/monitoring/signals").json()
+
+def test_auth_and_role_access():
+    assert public.get("/api/dashboard-summary").status_code==401
+    assert merchant.get("/api/dashboard-summary").status_code==200
+    assert merchant.get("/api/alerts").status_code==403
+    assert client.get("/api/alerts").status_code==200
+    assert admin.get("/api/users").status_code==200
+    assert client.get("/api/users").status_code==403
+    assert merchant.get("/api/admin/models").status_code==403
+    assert admin.get("/api/admin/models").status_code==200
+
+def test_register_and_token_logout():
+    email=f"user-{uuid.uuid4().hex}@example.test"
+    registered=public.post("/api/auth/register",json={"name":"New merchant","email":email,"password":"strong-demo-pass"})
+    assert registered.status_code==201
+    login=public.post("/api/auth/login",json={"email":email,"password":"strong-demo-pass"})
+    token=login.json()["access_token"]
+    session=TestClient(app,headers={"Authorization":f"Bearer {token}"})
+    assert session.get("/api/auth/me").status_code==200
+    assert session.post("/api/auth/logout").status_code==200
+    assert session.get("/api/auth/me").status_code==401

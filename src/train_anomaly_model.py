@@ -1,17 +1,14 @@
 """Fit an Isolation Forest on generated mostly-normal transaction events."""
 from pathlib import Path
 import joblib
-from sklearn.ensemble import IsolationForest
 from src.data_generator import generate_transactions
-from src.preprocessing import prepare_features, FEATURES
-
+from src.anomaly_detection import train_anomaly_model
 ROOT = Path(__file__).resolve().parents[1]
 
 def train(n: int = 20_000):
     data = generate_transactions(n)
-    # Fit on the unlabeled feature distribution; fraud labels are not used.
-    model = IsolationForest(n_estimators=200, contamination="auto", random_state=42, n_jobs=-1)
-    model.fit(prepare_features(data[FEATURES]))
+    # The shared pipeline scales numeric columns and safely encodes categories.
+    model = train_anomaly_model(data)
     (ROOT / "models").mkdir(exist_ok=True)
     joblib.dump(model, ROOT / "models" / "anomaly_model.pkl")
     print(f"Saved unsupervised anomaly model using {n:,} synthetic events")

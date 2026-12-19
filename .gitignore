@@ -7,6 +7,5 @@ venv/
 .DS_Store
 *.log
 data/*.db
+data/*.csv
 models/*.pkl
-
-.pytest_cache/

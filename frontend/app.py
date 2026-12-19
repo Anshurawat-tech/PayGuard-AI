@@ -1,12 +1,12 @@
 """PayGuard AI merchant and risk-analyst console (synthetic-data demo)."""
 import os
-from datetime import date, timedelta
 import requests
 import pandas as pd
 import streamlit as st
 
 API = os.getenv("PAYGUARD_API_URL", "http://127.0.0.1:8000").rstrip("/")
-NAV = ["Overview", "Transactions", "Risk checker", "Fraud desk", "Analytics", "Reports", "Settings"]
+MERCHANT_NAV = ["Overview", "Transactions", "Risk checker", "Analytics", "Reports"]
+NAV = MERCHANT_NAV + ["Fraud desk", "Settings", "User management"]
 
 st.set_page_config(page_title="PayGuard AI · Risk Console", page_icon="🛡️", layout="wide", initial_sidebar_state="expanded")
 st.markdown("""
@@ -33,7 +33,9 @@ small,.muted{color:#8594a4}
 
 def api(path, method="GET", payload=None, fallback=None, timeout=8):
     try:
-        response = requests.request(method, f"{API}{path}", json=payload, timeout=timeout)
+        token = st.session_state.get("access_token")
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        response = requests.request(method, f"{API}{path}", json=payload, headers=headers, timeout=timeout)
         response.raise_for_status()
         return response.json() if "application/json" in response.headers.get("content-type", "") else response.content
     except requests.RequestException as exc:
@@ -57,17 +59,70 @@ def badge_risk(level):
 with st.sidebar:
     st.markdown('<div style="font-size:1.35rem;font-weight:800;color:#f2f7fa">🛡️ PayGuard <span style="color:#61e3bd">AI</span></div>', unsafe_allow_html=True)
     st.caption("PAYMENT RISK INTELLIGENCE")
-    page = st.radio("Workspace", NAV, label_visibility="collapsed")
-    st.divider()
-    st.markdown("**Demo workspace**")
-    st.caption("Northstar Retail · Risk analyst")
     health = api("/api/health", fallback={}) or {}
     st.caption("● API connected" if health.get("status") == "ok" else "○ API unavailable")
-    if health.get("status") == "ok":
+    token = st.session_state.get("access_token")
+    user = st.session_state.get("user", {})
+    if token:
+        role = user.get("role", "merchant")
+        allowed = list(MERCHANT_NAV)
+        if role in {"risk_analyst", "admin"}: allowed.append("Fraud desk")
+        if role == "admin": allowed.extend(["Settings", "User management"])
+        page = st.radio("Workspace", allowed, label_visibility="collapsed")
+        st.divider()
+        st.markdown(f"**{user.get('name', 'Workspace user')}**")
+        st.caption(f"{user.get('email', '')} · {role.replace('_', ' ').title()}")
         model_label = "Trained models" if health.get("fraud_model_loaded") else "Rules fallback"
         st.caption(f"Prediction engine · {model_label}")
+        if st.button("Sign out", use_container_width=True):
+            api("/api/auth/logout", "POST", fallback={})
+            st.session_state.pop("access_token", None)
+            st.session_state.pop("user", None)
+            st.rerun()
+    else:
+        page = "Sign in"
     st.divider()
     st.caption("Synthetic demo data · No real payment records")
+
+if not st.session_state.get("access_token"):
+    header("Secure workspace", "Welcome to PayGuard AI.", "Sign in to the payment-risk console or create a merchant demo account.")
+    signin, signup = st.tabs(["Sign in", "Create merchant account"])
+    with signin:
+        with st.form("login_form"):
+            email = st.text_input("Email", value="merchant@demo.payguard.local")
+            password = st.text_input("Password", type="password", value="demo-merchant")
+            submit_login = st.form_submit_button("Sign in", type="primary", use_container_width=True)
+        if submit_login:
+            try:
+                response = requests.post(f"{API}/api/auth/login", json={"email": email, "password": password}, timeout=8)
+                if response.ok:
+                    result = response.json()
+                    st.session_state.access_token = result["access_token"]
+                    st.session_state.user = result["user"]
+                    st.rerun()
+                else: st.error(response.json().get("detail", "Sign in failed"))
+            except requests.RequestException as exc: st.error(f"Could not connect to the API: {exc}")
+        st.caption("Demo access: merchant@demo.payguard.local / demo-merchant · analyst@demo.payguard.local / demo-analyst · admin@demo.payguard.local / demo-admin")
+    with signup:
+        with st.form("register_form"):
+            name = st.text_input("Your name")
+            new_email = st.text_input("Work email")
+            new_password = st.text_input("Password", type="password", help="At least 10 characters")
+            submit_signup = st.form_submit_button("Create merchant account", type="primary", use_container_width=True)
+        if submit_signup:
+            try:
+                response = requests.post(f"{API}/api/auth/register", json={"name": name, "email": new_email, "password": new_password}, timeout=8)
+                if response.status_code == 201: st.success("Account created. Sign in with your new credentials.")
+                else: st.error(response.json().get("detail", "Registration failed"))
+            except requests.RequestException as exc: st.error(f"Could not connect to the API: {exc}")
+    st.stop()
+
+profile = api("/api/auth/me", fallback=None)
+if not profile:
+    st.session_state.pop("access_token", None)
+    st.session_state.pop("user", None)
+    st.warning("Your session expired. Please sign in again.")
+    st.stop()
 
 if page == "Overview":
     header("Merchant intelligence / 01", "Risk, at a glance.", "Your transaction health, fraud signals, and payment performance in one workspace.")
@@ -75,6 +130,9 @@ if page == "Overview":
     cards = st.columns(5)
     metrics = [("Transactions", f"{stats.get('total_transactions', 0):,}"), ("Payment volume", money(stats.get("total_amount"))), ("Success rate", f"{stats.get('success_rate', 0):.1f}%"), ("Fraud events", f"{stats.get('fraud_count', 0):,}"), ("Open alerts", f"{stats.get('open_alerts', 0):,}")]
     for col, (label, value) in zip(cards, metrics): col.metric(label, value)
+    signals=api("/api/monitoring/signals",fallback={}) or {}
+    for signal in signals.get("signals",[]):
+        st.warning(signal["message"]+f" Current {signal['current_rate']:.1%} vs baseline {signal['baseline_rate']:.1%}.")
     left, right = st.columns([1.5, 1])
     with left:
         st.subheader("Fraud activity")
@@ -139,13 +197,18 @@ elif page == "Risk checker":
             method=st.selectbox("Payment method",["UPI","Card","Wallet","Net Banking"])
             device=st.selectbox("Device type",["Android","iOS","Desktop"])
             location=st.selectbox("Location",["Delhi","Mumbai","Bengaluru","Hyderabad","Other"])
-            c1,c2=st.columns(2)
+            c1,c2,c3=st.columns(3)
             failures=c1.number_input("Previous failed attempts",0,50,0)
-            hour=c2.slider("Transaction hour",0,23,13)
+            previous_count=c2.number_input("Previous transactions",0,500,20)
+            hour=c3.slider("Transaction hour",0,23,13)
             c3,c4=st.columns(2)
             new_device=c3.checkbox("New device")
             new_location=c4.checkbox("Unusual location")
             ip_risk=st.slider("IP risk signal",0.0,1.0,.08,.01)
+            v1,v2,v3=st.columns(3)
+            velocity=v1.number_input("Transactions / 10 min",0,100,0)
+            amount_ratio=v2.number_input("Amount vs usual ×",0.0,100.0,1.0,.5)
+            linked_accounts=v3.number_input("Accounts using device",1,100,1)
             international=st.checkbox("International transaction")
             submitted=st.form_submit_button("Analyze payment",type="primary",use_container_width=True)
     with right:
@@ -153,20 +216,20 @@ elif page == "Risk checker":
         st.markdown("**Low** · Allow — no strong risk indicators.  \n**Medium** · Temporarily hold — verify before proceeding.  \n**High** · Manual review — escalate to a risk analyst.")
         st.info("A risk score is decision support, not proof of fraud. This demo does not block payments.")
     if submitted:
-        payload={"transaction_amount":amount,"payment_method":method,"device_type":device,"operating_system":device,"location":location,"previous_failed_count":failures,"transaction_hour":hour,"is_new_device":new_device,"is_new_location":new_location,"ip_risk_score":ip_risk,"is_international":international}
+        payload={"transaction_amount":amount,"payment_method":method,"device_type":device,"operating_system":device,"location":location,"previous_failed_count":failures,"previous_transaction_count":previous_count,"transaction_hour":hour,"is_new_device":new_device,"is_new_location":new_location,"ip_risk_score":ip_risk,"is_international":international,"transactions_in_last_10_minutes":velocity,"amount_deviation_ratio":amount_ratio,"device_account_count":linked_accounts}
         result=api("/api/predict-fraud","POST",payload,fallback=None,timeout=30)
         success=api("/api/predict-payment-status","POST",payload,fallback=None,timeout=30)
         anomaly=api("/api/detect-anomaly","POST",payload,fallback=None,timeout=30)
         if result:
             st.divider()
             scorecol, riskcol, actioncol, successcol=st.columns(4)
-            scorecol.metric("Fraud probability",f"{result['fraud_probability']:.1%}")
+            scorecol.metric("Model fraud probability",f"{result['fraud_probability']:.1%}")
             riskcol.markdown("**Risk level**<br>"+badge_risk(result["risk_level"]),unsafe_allow_html=True)
             actioncol.metric("Recommended action",result["recommended_action"])
             successcol.metric("Payment success likelihood",f"{success['success_probability']:.1%}" if success else "Unavailable")
             st.markdown("#### Why this was flagged")
             st.write(" · ".join(result["reasons"]))
-            st.caption(f"Anomaly score {anomaly['anomaly_score']:.2f} · Prediction engine {result['model_version']} · Transaction {result['transaction_id']}")
+            st.caption(f"Composite risk score {result['risk_score']:.1%} · Anomaly score {anomaly['anomaly_score']:.2f} · Prediction engine {result['model_version']} · Transaction {result['transaction_id']}")
             st.success("Saved to the transaction explorer" if result.get("transaction_id") else "Analysis complete")
 
 elif page == "Fraud desk":
@@ -187,7 +250,7 @@ elif page == "Fraud desk":
                 predictions=detail.get("predictions",[])
                 if predictions:
                     prediction=predictions[0]
-                    st.write(f"Risk score **{float(prediction['fraud_probability']):.1%}** · {prediction['risk_level']} risk · {prediction['recommended_action']}")
+                    st.write(f"Composite risk score **{float(prediction.get('risk_score', prediction['fraud_probability'])):.1%}** · model probability {float(prediction['fraud_probability']):.1%} · {prediction['risk_level']} risk · {prediction['recommended_action']}")
                     with st.form(f"review_{alert['alert_id']}"):
                         new_status=st.selectbox("Update status",["reviewing","resolved","false_positive"],key=f"status_{alert['alert_id']}")
                         reviewer=st.text_input("Analyst name",value="Risk analyst",key=f"analyst_{alert['alert_id']}")
@@ -240,7 +303,9 @@ elif page == "Reports":
         st.markdown("#### Fraud alert report")
         st.caption(f"All alert states · {len(alerts)} alerts")
         if alerts: st.download_button("Download alerts CSV",pd.DataFrame(alerts).to_csv(index=False),"payguard_alerts.csv","text/csv",use_container_width=True)
-    st.info("Reports contain simulated educational records only. PDF report generation is not included in this MVP.")
+    pdf = api("/api/reports/summary.pdf", fallback=None, timeout=20)
+    if isinstance(pdf, bytes): st.download_button("Download merchant summary PDF",pdf,"payguard_summary.pdf","application/pdf")
+    st.caption("Reports contain simulated educational records only.")
 
 elif page == "Settings":
     header("Configuration / 07", "Risk policy settings.", "Set the risk bands that guide recommendations. Changes affect subsequent fraud checks.")
@@ -265,4 +330,45 @@ elif page == "Settings":
     st.markdown("#### Demo environment")
     st.write("Prediction model:","Trained Random Forest" if health.get("fraud_model_loaded") else "Interpretable rule fallback")
     st.write("Data source: synthetic transactions · Storage: local SQLite")
-    st.warning("Authentication, access control, and production security are not implemented. Do not connect live payment data.")
+    st.warning("The demo accounts and local secret are for development only. Set PAYGUARD_SECRET_KEY before deployment; do not connect live payment data.")
+    st.divider()
+    st.markdown("#### Model registry")
+    models=api("/api/admin/models",fallback=[]) or []
+    model_cols=st.columns(3)
+    for col,model in zip(model_cols,models):
+        col.metric(f"{model['model_name'].title()} model", "Trained" if model["trained"] else "Fallback")
+        if model["updated_at"]: col.caption(f"Updated {model['updated_at'][:10]} · {model['size_bytes']:,} bytes")
+    with st.form("train_model"):
+        chosen_model=st.selectbox("Model to train",["fraud","success","anomaly"],format_func=lambda value:{"fraud":"Fraud classifier","success":"Payment-success predictor","anomaly":"Isolation Forest"}[value])
+        row_count=st.select_slider("Synthetic training rows",options=[1000,5000,10000,20000,35000,50000],value=20000)
+        train_now=st.form_submit_button("Start model training",type="primary")
+    if train_now:
+        job=api("/api/admin/models/train","POST",{"model_name":chosen_model,"records":row_count},fallback=None,timeout=20)
+        if job: st.success(f"Training queued · job {job['job_id']}")
+    jobs=api("/api/admin/models/jobs",fallback=[]) or []
+    if jobs: st.dataframe(pd.DataFrame(jobs),use_container_width=True,hide_index=True)
+
+elif page == "User management":
+    header("Administration / 08", "Workspace access.", "Create demo users, manage account availability, and assign merchant or analyst roles.")
+    users = api("/api/users", fallback=[]) or []
+    if users:
+        display = pd.DataFrame(users).rename(columns={"user_id":"ID", "name":"Name", "email":"Email", "role":"Role", "is_active":"Active", "created_at":"Created"})
+        st.dataframe(display, use_container_width=True, hide_index=True)
+    with st.expander("Create a workspace user", expanded=False):
+        with st.form("create_user"):
+            full_name = st.text_input("Full name")
+            user_email = st.text_input("Email")
+            user_password = st.text_input("Temporary password (10+ characters)", type="password")
+            user_role = st.selectbox("Role", ["merchant", "risk_analyst", "admin"])
+            create = st.form_submit_button("Create user", type="primary")
+        if create:
+            result = api("/api/users", "POST", {"name":full_name,"email":user_email,"password":user_password,"role":user_role}, fallback=None)
+            if result: st.success(f"Created {result['email']} as {result['role']}."); st.rerun()
+    if users:
+        selected_user = st.selectbox("Account to update", users, format_func=lambda user: f"{user['name']} · {user['email']} · {'active' if user['is_active'] else 'disabled'}")
+        if selected_user["user_id"] != st.session_state.user["user_id"]:
+            target_active = not bool(selected_user["is_active"])
+            action_label = "Reactivate account" if target_active else "Disable account"
+            if st.button(action_label):
+                updated = api(f"/api/users/{selected_user['user_id']}", "PATCH", {"is_active":target_active}, fallback=None)
+                if updated: st.success("Account status updated."); st.rerun()

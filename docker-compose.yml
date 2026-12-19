@@ -1,0 +1,34 @@
+services:
+  api:
+    build: .
+    command: ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    environment:
+      PAYGUARD_SECRET_KEY: ${PAYGUARD_SECRET_KEY:-payguard-compose-demo-only-secret}
+    volumes:
+      - payguard-data:/app/data
+      - payguard-models:/app/models
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  dashboard:
+    build: .
+    command: ["streamlit", "run", "frontend/app.py", "--server.address", "0.0.0.0", "--server.port", "8501", "--server.enableCORS", "false", "--server.enableXsrfProtection", "false"]
+    ports:
+      - "8501:8501"
+    environment:
+      PAYGUARD_API_URL: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  payguard-data:
+  payguard-models:

@@ -4,16 +4,17 @@
 
 ## What’s included
 
-- Synthetic transaction generator and feature preparation (`src/`)
+- Synthetic transaction generator and feature preparation (`src/`), including 10-minute/24-hour velocity, failure ratio, amount-deviation ratio, and device-account concentration signals
 - Random Forest training scripts for fraud and payment success (`src/train_fraud_model.py`, `src/train_success_model.py`)
 - Isolation Forest anomaly scorer with a transparent heuristic fallback
-- Explainable risk signals, recommendation of allow / temporary hold / manual review
-- FastAPI endpoints for predictions, transactions, dashboard summaries, failure breakdowns, and analyst alerts (`backend/`)
-- Streamlit merchant and risk-analyst console with overview, transaction explorer, risk checker, alert review, analytics, CSV reports, and configurable risk bands (`frontend/app.py`)
-- Analyst prediction feedback and model-agreement summary APIs
-- Pytest coverage for basic data and API behavior
+- Explainable risk signals, separate model fraud probability and transparent composite risk score, and allow / temporary hold / manual review recommendations
+- FastAPI API for predictions, transactions, analytics, alert review, feedback, user management, and PDF/CSV reports (`backend/`)
+- Streamlit merchant/admin/risk-analyst console with sign-in, overview, transaction explorer, risk checker, alert investigation, analytics, reports, configurable risk bands, and user management (`frontend/app.py`)
+- Role-scoped demo API access, password hashing, expiring signed access tokens, and administrator-triggered model training jobs
+- Two runnable Jupyter notebooks for exploratory analysis and baseline model comparison
+- Pytest coverage for model/data utilities, API workflows, role checks, and exports
 
-The API works immediately with deterministic rule-based prediction fallbacks. Train the models to switch the fraud and success endpoints to their fitted Random Forest pipelines. Prediction scores from the generated data are for demonstrating software behavior only; they are not validated for real payment decisions.
+The API works immediately with deterministic rule-based prediction fallbacks. Train models from the administrator console or the CLI to use fitted pipelines. Prediction scores from the generated data are for demonstrating software behavior only; they are not validated for real payment decisions. Demo-only accounts are seeded on first run: `merchant@demo.payguard.local` / `demo-merchant`, `analyst@demo.payguard.local` / `demo-analyst`, and `admin@demo.payguard.local` / `demo-admin`. Replace/remove these defaults before any deployment.
 
 ## Quick start
 
@@ -24,7 +25,9 @@ python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\\Scripts\\activate
 pip install -r requirements.txt
 
-# Run the API (seeds local SQLite with synthetic demo transactions on first start)
+# Use a private secret outside local development; the built-in default is demo-only.
+export PAYGUARD_SECRET_KEY="replace-with-a-long-random-secret"
+# Run the API (seeds local SQLite with synthetic demo transactions and accounts)
 uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
@@ -34,7 +37,17 @@ Open `http://localhost:8000/docs` for interactive API documentation. In another 
 streamlit run frontend/app.py --server.address 0.0.0.0
 ```
 
-The dashboard defaults to the API at `http://127.0.0.1:8000`. To point it elsewhere, set `PAYGUARD_API_URL` in the dashboard process environment.
+The dashboard defaults to the API at `http://127.0.0.1:8000`. To point it elsewhere, set `PAYGUARD_API_URL` in the dashboard process environment. On first launch, use a seeded demo login from the list above, or register a merchant account.
+
+### Run the entire stack with Docker Compose
+
+```bash
+# Optional: set a unique long random secret before exposing the app.
+export PAYGUARD_SECRET_KEY="replace-with-a-long-random-secret"
+docker compose up --build
+```
+
+Open `http://localhost:8501` for the app and `http://localhost:8000/docs` for the API. Compose persists the SQLite database and locally trained model artifacts in named volumes.
 
 ## Generate data and train models
 
@@ -46,21 +59,26 @@ python -m src.train_success_model
 python -m src.train_anomaly_model
 ```
 
-The generator writes `data/raw_transactions.csv`. Model artifacts are saved under `models/` and are intentionally not committed. Fraud evaluation prints precision, recall, F1, and PR-AUC; prioritize precision-recall analysis over accuracy due to class imbalance.
+The generator writes `data/raw_transactions.csv`. Model artifacts are saved under `models/` and are intentionally not committed. Fraud evaluation prints precision, recall, F1, and PR-AUC; prioritize precision-recall analysis over accuracy due to class imbalance. The notebooks can be opened from the repository root after installing `jupyterlab` (`pip install jupyterlab`) and launching `jupyter lab`.
 
 ## API overview
 
+All `/api/*` routes require a bearer access token except `GET /api/health`, `POST /api/auth/login`, and `POST /api/auth/register`. Merchant accounts may access payment analytics and predictions; risk analysts can review alerts/feedback; admins can manage users, risk thresholds, and model training.
+
+- `POST /api/auth/login`, `POST /api/auth/register`, `GET /api/auth/me`, `POST /api/auth/logout`
+- `GET /api/users`, `POST /api/users`, `PATCH /api/users/{user_id}` (admin)
+- `GET /api/admin/models`, `POST /api/admin/models/train`, `GET /api/admin/models/jobs` (admin)
 - `GET /api/health`
 - `POST /api/predict-fraud`
 - `POST /api/predict-payment-status`
 - `POST /api/detect-anomaly`
 - `GET /api/transactions`, `GET /api/transactions/{transaction_id}`, `POST /api/transactions`
-- `GET /api/dashboard-summary`, `GET /api/fraud-trends`, `GET /api/payment-success-rate`, `GET /api/failure-reasons`
+- `GET /api/dashboard-summary`, `GET /api/fraud-trends`, `GET /api/monitoring/signals`, `GET /api/payment-success-rate`, `GET /api/failure-reasons`
 - `GET /api/alerts`, `PATCH /api/alerts/{alert_id}`
 - `GET /api/device-risk`, `GET /api/location-risk`
 - `GET /api/settings/risk-thresholds`, `PUT /api/settings/risk-thresholds`
 - `POST /api/feedback`, `GET /api/feedback/summary`
-- `GET /api/reports/transactions.csv`
+- `GET /api/reports/transactions.csv`, `GET /api/reports/summary.pdf`
 
 Example request:
 
@@ -81,7 +99,7 @@ Example request:
 
 ```text
  data/         Synthetic CSV output and local SQLite database
- notebooks/    Analysis notebooks (planned)
+ notebooks/    Data analysis and model comparison notebooks
  src/          Data, features, models, and explanations
  models/       Locally trained model artifacts (not committed)
  backend/      FastAPI app and SQLite persistence
@@ -91,7 +109,7 @@ Example request:
 
 ## Limitations and responsible use
 
-This prototype has no production authentication, authorization, secrets management, payment gateway integration, or compliance controls. Do not expose it publicly with real transaction data. The synthetic labels and simple rules are not an indicator of real-world fraud. Risk scores are not ground truth; recommendations are intended to support human review and should not automatically decline a payment. Before any real deployment, obtain appropriately licensed and anonymized data, run rigorous temporal and bias evaluations, establish privacy/security controls, and validate thresholds with qualified risk teams.
+The demo includes basic local accounts and role checks, but this is not production-grade identity, authorization, session revocation, secrets management, tenant isolation, payment gateway integration, or compliance. Demo credentials and a development signing-key fallback are present for local convenience—replace/remove them, configure `PAYGUARD_SECRET_KEY`, and perform a security review before any deployment. Do not expose it publicly with real transaction data. The synthetic labels and simple rules are not an indicator of real-world fraud. Risk scores are not ground truth; recommendations are intended to support human review and should not automatically decline a payment. Before any real deployment, obtain appropriately licensed and anonymized data, run rigorous temporal and bias evaluations, establish privacy/security controls, and validate thresholds with qualified risk teams.
 
 ## Tests
 
