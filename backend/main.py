@@ -5,6 +5,7 @@ import io
 import sqlite3
 import uuid
 import re
+import os
 from io import BytesIO
 from datetime import datetime, timezone
 import joblib
@@ -22,21 +23,23 @@ from backend.database import connect, initialize
 from backend.auth import current_user, create_token, hash_password, verify_password, revoke_token
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL_DIR = ROOT / "models"
+MODEL_DIR = Path(os.getenv("PAYGUARD_MODEL_DIR", str(ROOT / "models")))
 app = FastAPI(title="PayGuard AI", description="Synthetic-data payment risk monitoring and prediction API", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 @app.middleware("http")
 async def require_demo_auth(request, call_next):
     path = request.url.path
-    if request.method != "OPTIONS" and path.startswith("/api/") and path not in {"/api/health", "/api/auth/login", "/api/auth/register"}:
+    if request.method != "OPTIONS" and path.startswith("/api/") and path not in {"/api/health", "/api/auth/login", "/api/auth/register", "/api/auth/password-reset/request"}:
         try:
             user = current_user(request)
             request.state.user = user
             role = user["role"]
             if (path.startswith("/api/settings") or path.startswith("/api/users") or path.startswith("/api/admin")) and role != "admin":
                 return JSONResponse({"detail": "Administrator role required"}, status_code=403)
-            if (path.startswith("/api/alerts") or path.startswith("/api/feedback")) and role not in {"risk_analyst", "admin"}:
+            if path.startswith("/api/alerts") and request.method != "GET" and role not in {"risk_analyst", "admin"}:
+                return JSONResponse({"detail": "Risk analyst role required"}, status_code=403)
+            if path.startswith("/api/feedback") and role not in {"risk_analyst", "admin"}:
                 return JSONResponse({"detail": "Risk analyst role required"}, status_code=403)
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
@@ -52,6 +55,12 @@ with connect() as db:
 class LoginInput(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     password: str = Field(min_length=1, max_length=256)
+
+class PasswordResetRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+
+class PasswordResetResolve(BaseModel):
+    temporary_password: str = Field(min_length=10, max_length=256)
 
 class RegistrationInput(BaseModel):
     name: str = Field(min_length=2, max_length=100)
@@ -176,6 +185,15 @@ def register(payload: RegistrationInput):
         row = db.execute("SELECT user_id,name,email,role FROM users WHERE user_id=?", (cur.lastrowid,)).fetchone()
     return dict(row)
 
+@app.post("/api/auth/password-reset/request")
+def request_password_reset(payload: PasswordResetRequest):
+    email = _validated_email(payload.email)
+    with connect() as db:
+        row = db.execute("SELECT user_id FROM users WHERE email=? AND is_active=1", (email,)).fetchone()
+        db.execute("INSERT INTO password_reset_requests(email,user_id) VALUES(?,?)", (email, row["user_id"] if row else None))
+    # Always return the same message so the endpoint does not reveal account existence.
+    return {"message":"If this account exists, the reset request has been sent to the administrator."}
+
 @app.get("/api/auth/me")
 def who_am_i(request: Request):
     return current_user(request)
@@ -211,6 +229,23 @@ def set_user_status(user_id: int, payload: UserStatusUpdate, request: Request):
         cur = db.execute("UPDATE users SET is_active=? WHERE user_id=?", (int(payload.is_active), user_id))
         if cur.rowcount == 0: raise HTTPException(404, "User not found")
         return dict(db.execute("SELECT user_id,name,email,role,is_active,created_at FROM users WHERE user_id=?", (user_id,)).fetchone())
+
+@app.get("/api/admin/password-reset-requests")
+def password_reset_requests():
+    with connect() as db:
+        return [dict(row) for row in db.execute("SELECT r.reset_id,r.email,r.status,r.created_at,r.resolved_at,r.resolved_by,u.name FROM password_reset_requests r LEFT JOIN users u ON u.user_id=r.user_id ORDER BY r.created_at DESC LIMIT 200")]
+
+@app.post("/api/admin/password-reset-requests/{reset_id}/resolve")
+def resolve_password_reset(reset_id: int, payload: PasswordResetResolve, request: Request):
+    current=current_user(request)
+    with connect() as db:
+        row=db.execute("SELECT user_id,status FROM password_reset_requests WHERE reset_id=?",(reset_id,)).fetchone()
+        if not row: raise HTTPException(404,"Reset request not found")
+        if not row["user_id"]: raise HTTPException(404,"No active account matches this request")
+        if row["status"] != "pending": raise HTTPException(409,"Reset request has already been resolved")
+        db.execute("UPDATE users SET password_hash=? WHERE user_id=?",(hash_password(payload.temporary_password),row["user_id"]))
+        db.execute("UPDATE password_reset_requests SET status='resolved',resolved_at=CURRENT_TIMESTAMP,resolved_by=? WHERE reset_id=?",(current["email"],reset_id))
+        return dict(db.execute("SELECT reset_id,email,status,resolved_at,resolved_by FROM password_reset_requests WHERE reset_id=?",(reset_id,)).fetchone())
 
 @app.get("/")
 def root(): return {"name": "PayGuard AI", "docs": "/docs", "health": "/api/health", "notice": "Educational demo; data is synthetic."}
@@ -270,11 +305,26 @@ def predict_fraud(payload: TransactionInput):
 def predict_payment_status(payload: TransactionInput):
     tx = _enrich_transaction(payload.model_dump()); model = _model("success_model.pkl")
     if model:
-        probability = float(model.predict_proba(prepare_features(tx))[0, 1]); model_version = "random-forest-v1"
+        raw = model.predict_proba(prepare_features(tx))[0]
+        status_probabilities = {"successful":0.0,"failed":0.0,"pending":0.0}
+        for label, value in zip(model.classes_, raw):
+            name = str(label)
+            if name in status_probabilities:
+                status_probabilities[name] = float(value)
+            elif name in {"0", "1"}:  # Backward compatibility with old binary demo artifacts.
+                status_probabilities["successful" if name == "1" else "failed"] = float(value)
+        total = sum(status_probabilities.values())
+        status_probabilities = {key:value/total for key,value in status_probabilities.items()} if total else {"successful":1.0,"failed":0.0,"pending":0.0}
+        model_version = "random-forest-v2"
     else:
-        failure = min(.85, .08 + .07 * tx["previous_failed_count"] + .08 * (tx["payment_method"] == "Net Banking") + .05 * (tx["device_type"] == "Android"))
-        probability = 1 - failure; model_version = "rules-fallback-v1"
-    return {"success_probability": round(probability, 4), "predicted_status": "successful" if probability >= .6 else "failed", "model_version": model_version}
+        failure = min(.8, .05 + .06 * tx["previous_failed_count"] + .07 * (tx["payment_method"] == "Net Banking") + .04 * (tx["device_type"] == "Android"))
+        pending = min(.25, .01 + .02 * (tx["transactions_in_last_10_minutes"] >= 4) + .02 * (tx["transaction_hour"] < 5))
+        status_probabilities = {"successful":max(0.0,1-failure-pending),"failed":failure,"pending":pending}
+        total=sum(status_probabilities.values())
+        status_probabilities={key:value/total for key,value in status_probabilities.items()}
+        model_version = "rules-fallback-v2"
+    predicted_status=max(status_probabilities,key=status_probabilities.get)
+    return {"success_probability":round(status_probabilities["successful"],4),"failure_probability":round(status_probabilities["failed"],4),"pending_probability":round(status_probabilities["pending"],4),"status_probabilities":{key:round(value,4) for key,value in status_probabilities.items()},"predicted_status":predicted_status,"model_version":model_version}
 @app.post("/api/detect-anomaly")
 def detect_anomaly(payload: TransactionInput):
     tx=_enrich_transaction(payload.model_dump()); score=score_anomaly(tx)
@@ -313,7 +363,7 @@ def dashboard_summary():
 @app.get("/api/fraud-trends")
 def fraud_trends():
     with connect() as db:
-        rows=db.execute("SELECT substr(created_at,1,10) day, COUNT(*) transactions, SUM(is_fraud) fraud_count FROM transactions GROUP BY day ORDER BY day").fetchall()
+        rows=db.execute("SELECT date(created_at) day,COUNT(*) transactions,ROUND(COALESCE(SUM(transaction_amount),0),2) total_amount,SUM(is_fraud) fraud_count FROM transactions GROUP BY date(created_at) ORDER BY day").fetchall()
     return [dict(x) for x in rows]
 
 @app.get("/api/monitoring/signals")
@@ -346,7 +396,7 @@ def failure_reasons():
 @app.get("/api/alerts")
 def alerts(status: str|None=None):
     with connect() as db:
-        q="SELECT a.*,t.user_id,t.transaction_amount,t.location FROM alerts a LEFT JOIN transactions t USING(transaction_id)"; args=[]
+        q="SELECT a.*,t.user_id,t.transaction_amount,t.location,p.fraud_probability,p.risk_score,p.risk_level,p.created_at AS prediction_created_at FROM alerts a LEFT JOIN transactions t USING(transaction_id) LEFT JOIN predictions p ON p.prediction_id=(SELECT MAX(p2.prediction_id) FROM predictions p2 WHERE p2.transaction_id=a.transaction_id)"; args=[]
         if status: q += " WHERE a.alert_status=?"; args.append(status)
         q += " ORDER BY a.created_at DESC LIMIT 500"
         return [dict(x) for x in db.execute(q,args).fetchall()]
