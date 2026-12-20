@@ -1,5 +1,6 @@
 """Categorical-safe Isolation Forest training and scoring helpers."""
 from pathlib import Path
+import os
 import joblib
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import IsolationForest
@@ -23,7 +24,8 @@ def train_anomaly_model(data, n_estimators: int = 200):
 
 
 def score_anomaly(tx, model=None):
-    path = Path(__file__).resolve().parents[1] / "models" / "anomaly_model.pkl"
+    model_dir = Path(os.getenv("PAYGUARD_MODEL_DIR", str(Path(__file__).resolve().parents[1] / "models")))
+    path = model_dir / "anomaly_model.pkl"
     if model is None and path.exists():
         model = joblib.load(path)
     if model is None:

@@ -9,3 +9,7 @@ venv/
 data/*.db
 data/*.csv
 models/*.pkl
+
+# Next.js generated files
+web/node_modules/
+web/.next/

@@ -5,8 +5,8 @@ import pandas as pd
 import streamlit as st
 
 API = os.getenv("PAYGUARD_API_URL", "http://127.0.0.1:8000").rstrip("/")
-MERCHANT_NAV = ["Overview", "Transactions", "Risk checker", "Analytics", "Reports"]
-NAV = MERCHANT_NAV + ["Fraud desk", "Settings", "User management"]
+MERCHANT_NAV = ["Dashboard", "Transaction checker", "Fraud alerts", "Analytics", "Reports"]
+ADMIN_NAV = ["Settings", "User management"]
 
 st.set_page_config(page_title="PayGuard AI · Risk Console", page_icon="🛡️", layout="wide", initial_sidebar_state="expanded")
 st.markdown("""
@@ -66,15 +66,14 @@ with st.sidebar:
     if token:
         role = user.get("role", "merchant")
         allowed = list(MERCHANT_NAV)
-        if role in {"risk_analyst", "admin"}: allowed.append("Fraud desk")
-        if role == "admin": allowed.extend(["Settings", "User management"])
+        if role == "admin": allowed.extend(ADMIN_NAV)
         page = st.radio("Workspace", allowed, label_visibility="collapsed")
         st.divider()
         st.markdown(f"**{user.get('name', 'Workspace user')}**")
         st.caption(f"{user.get('email', '')} · {role.replace('_', ' ').title()}")
         model_label = "Trained models" if health.get("fraud_model_loaded") else "Rules fallback"
         st.caption(f"Prediction engine · {model_label}")
-        if st.button("Sign out", use_container_width=True):
+        if st.button("Sign out", width="stretch"):
             api("/api/auth/logout", "POST", fallback={})
             st.session_state.pop("access_token", None)
             st.session_state.pop("user", None)
@@ -86,12 +85,15 @@ with st.sidebar:
 
 if not st.session_state.get("access_token"):
     header("Secure workspace", "Welcome to PayGuard AI.", "Sign in to the payment-risk console or create a merchant demo account.")
-    signin, signup = st.tabs(["Sign in", "Create merchant account"])
+    signin, signup, reset = st.tabs(["Sign in", "Create merchant account", "Password reset"])
     with signin:
+        account_type=st.radio("Login portal",["Merchant","Risk analyst","Administrator"],horizontal=True)
+        demo_accounts={"Merchant":("merchant@demo.payguard.local","demo-merchant"),"Risk analyst":("analyst@demo.payguard.local","demo-analyst"),"Administrator":("admin@demo.payguard.local","demo-admin")}
+        default_email,default_password=demo_accounts[account_type]
         with st.form("login_form"):
-            email = st.text_input("Email", value="merchant@demo.payguard.local")
-            password = st.text_input("Password", type="password", value="demo-merchant")
-            submit_login = st.form_submit_button("Sign in", type="primary", use_container_width=True)
+            email = st.text_input("Email", value=default_email,key=f"login_email_{account_type}")
+            password = st.text_input("Password", type="password", value=default_password,key=f"login_password_{account_type}")
+            submit_login = st.form_submit_button("Sign in", type="primary", width="stretch")
         if submit_login:
             try:
                 response = requests.post(f"{API}/api/auth/login", json={"email": email, "password": password}, timeout=8)
@@ -108,13 +110,22 @@ if not st.session_state.get("access_token"):
             name = st.text_input("Your name")
             new_email = st.text_input("Work email")
             new_password = st.text_input("Password", type="password", help="At least 10 characters")
-            submit_signup = st.form_submit_button("Create merchant account", type="primary", use_container_width=True)
+            submit_signup = st.form_submit_button("Create merchant account", type="primary", width="stretch")
         if submit_signup:
             try:
                 response = requests.post(f"{API}/api/auth/register", json={"name": name, "email": new_email, "password": new_password}, timeout=8)
                 if response.status_code == 201: st.success("Account created. Sign in with your new credentials.")
                 else: st.error(response.json().get("detail", "Registration failed"))
             except requests.RequestException as exc: st.error(f"Could not connect to the API: {exc}")
+    with reset:
+        st.info("Submit a request for administrator review. After verifying your identity, the administrator can issue a temporary password out-of-band.")
+        with st.form("password_reset_request"):
+            reset_email=st.text_input("Account email",key="reset_email")
+            request_reset=st.form_submit_button("Request password reset",type="primary",width="stretch")
+        if request_reset:
+            result=api("/api/auth/password-reset/request","POST",{"email":reset_email},fallback=None)
+            if result: st.success(result["message"])
+        st.caption("This demo has no email delivery. Contact your administrator out-of-band after submitting your request.")
     st.stop()
 
 profile = api("/api/auth/me", fallback=None)
@@ -124,29 +135,30 @@ if not profile:
     st.warning("Your session expired. Please sign in again.")
     st.stop()
 
-if page == "Overview":
+if page == "Dashboard":
     header("Merchant intelligence / 01", "Risk, at a glance.", "Your transaction health, fraud signals, and payment performance in one workspace.")
     stats = api("/api/dashboard-summary", fallback={}) or {}
-    cards = st.columns(5)
-    metrics = [("Transactions", f"{stats.get('total_transactions', 0):,}"), ("Payment volume", money(stats.get("total_amount"))), ("Success rate", f"{stats.get('success_rate', 0):.1f}%"), ("Fraud events", f"{stats.get('fraud_count', 0):,}"), ("Open alerts", f"{stats.get('open_alerts', 0):,}")]
+    cards = st.columns(6)
+    metrics = [("Total transactions", f"{stats.get('total_transactions', 0):,}"), ("Successful", f"{stats.get('successful_payments', 0):,}"), ("Failed", f"{stats.get('failed_payments', 0):,}"), ("Fraud count", f"{stats.get('fraud_count', 0):,}"), ("Success rate", f"{stats.get('success_rate', 0):.1f}%"), ("Transaction amount", money(stats.get("total_amount")))]
     for col, (label, value) in zip(cards, metrics): col.metric(label, value)
+    st.caption(f"{stats.get('open_alerts', 0)} open fraud alerts · Average transaction {money(stats.get('average_transaction_amount'))}")
     signals=api("/api/monitoring/signals",fallback={}) or {}
     for signal in signals.get("signals",[]):
         st.warning(signal["message"]+f" Current {signal['current_rate']:.1%} vs baseline {signal['baseline_rate']:.1%}.")
-    left, right = st.columns([1.5, 1])
-    with left:
-        st.subheader("Fraud activity")
-        trend = api("/api/fraud-trends", fallback=[]) or []
-        if trend:
-            frame = pd.DataFrame(trend).set_index("day")[["fraud_count", "transactions"]]
-            st.area_chart(frame, color=["#ff7b7b", "#42bfa0"], height=260)
-        else: st.info("Trend data will appear after transactions are recorded.")
-    with right:
-        st.subheader("Payment methods")
-        methods = api("/api/payment-success-rate", fallback=[]) or []
-        if methods:
-            frame = pd.DataFrame(methods).set_index("payment_method")[["success_rate"]]
-            st.bar_chart(frame, color="#61e3bd", height=260)
+    trend=api("/api/fraud-trends",fallback=[]) or []
+    methods=api("/api/payment-success-rate",fallback=[]) or []
+    chart1,chart2,chart3=st.columns(3)
+    with chart1:
+        st.subheader("Daily transaction volume")
+        if trend: st.bar_chart(pd.DataFrame(trend).set_index("day")[["total_amount"]],color="#76a9fa",height=240)
+        else: st.info("Volume trend will appear as transactions are recorded.")
+    with chart2:
+        st.subheader("Fraud trend")
+        if trend: st.line_chart(pd.DataFrame(trend).set_index("day")[["fraud_count"]],color="#ff7b7b",height=240)
+        else: st.info("Fraud trend will appear as transactions are recorded.")
+    with chart3:
+        st.subheader("Success by payment method")
+        if methods: st.bar_chart(pd.DataFrame(methods).set_index("payment_method")[["success_rate"]],color="#61e3bd",height=240)
         else: st.info("No channel performance data available.")
     col1, col2 = st.columns([1.4, 1])
     with col1:
@@ -156,7 +168,7 @@ if page == "Overview":
             view = pd.DataFrame(rows)
             keep = [c for c in ["transaction_id", "transaction_amount", "payment_method", "transaction_status", "location", "created_at"] if c in view]
             view = view[keep].rename(columns={"transaction_id":"Transaction", "transaction_amount":"Amount ₹", "payment_method":"Method", "transaction_status":"Status", "location":"Location", "created_at":"Created"})
-            st.dataframe(view, use_container_width=True, hide_index=True)
+            st.dataframe(view, width="stretch", hide_index=True)
         else: st.info("No transactions yet.")
     with col2:
         st.subheader("Failure reasons")
@@ -164,30 +176,29 @@ if page == "Overview":
         if reasons: st.bar_chart(pd.DataFrame(reasons).set_index("reason")[["count"]], color="#f2b961")
         else: st.info("No payment failures recorded.")
 
-elif page == "Transactions":
-    header("Payments / 02", "Transaction explorer.", "Search, filter, and inspect transaction activity across the demo merchant account.")
-    f1, f2, f3 = st.columns([1, 1, 1.5])
-    status = f1.selectbox("Payment status", ["All", "successful", "failed", "pending"])
-    method = f2.selectbox("Payment method", ["All", "UPI", "Card", "Wallet", "Net Banking"])
-    query = f3.text_input("Search transaction, user, or location")
+    st.divider()
+    st.subheader("Transaction activity")
+    f1,f2,f3=st.columns([1,1,1.5])
+    status=f1.selectbox("Payment status",["All","successful","failed","pending"])
+    method=f2.selectbox("Payment method",["All","UPI","Card","Wallet","Net Banking"])
+    query=f3.text_input("Search transaction, user, or location")
     params=[]
-    if status != "All": params.append("status="+status)
-    if method != "All": params.append("payment_method="+method.replace(" ","%20"))
+    if status!="All": params.append("status="+status)
+    if method!="All": params.append("payment_method="+requests.utils.quote(method))
     if query: params.append("search="+requests.utils.quote(query))
-    path="/api/transactions?limit=500" + ("&"+"&".join(params) if params else "")
+    path="/api/transactions?limit=500"+("&"+"&".join(params) if params else "")
     rows=api(path,fallback=[]) or []
-    st.caption(f"{len(rows)} matching transactions · Showing latest 500")
+    st.caption(f"{len(rows)} matching transactions · latest 500")
     if rows:
         frame=pd.DataFrame(rows)
-        st.dataframe(frame,use_container_width=True,hide_index=True)
+        st.dataframe(frame,width="stretch",hide_index=True)
         st.download_button("Export filtered transactions",frame.to_csv(index=False),"payguard_transactions_filtered.csv","text/csv")
         selected=st.selectbox("Inspect transaction",frame.transaction_id.tolist())
         if st.button("Load transaction details"):
-            detail=api(f"/api/transactions/{selected}",fallback={}) or {}
-            st.json(detail)
+            st.json(api(f"/api/transactions/{selected}",fallback={}) or {})
     else: st.info("No transactions match the selected filters.")
 
-elif page == "Risk checker":
+elif page == "Transaction checker":
     header("Decision support / 03", "Check a transaction.", "Score a simulated payment, review contributing signals, and get a human-review recommendation.")
     left, right = st.columns([1.1, .9])
     with left:
@@ -210,7 +221,7 @@ elif page == "Risk checker":
             amount_ratio=v2.number_input("Amount vs usual ×",0.0,100.0,1.0,.5)
             linked_accounts=v3.number_input("Accounts using device",1,100,1)
             international=st.checkbox("International transaction")
-            submitted=st.form_submit_button("Analyze payment",type="primary",use_container_width=True)
+            submitted=st.form_submit_button("Analyze payment",type="primary",width="stretch")
     with right:
         st.markdown("#### How to read the result")
         st.markdown("**Low** · Allow — no strong risk indicators.  \n**Medium** · Temporarily hold — verify before proceeding.  \n**High** · Manual review — escalate to a risk analyst.")
@@ -226,41 +237,46 @@ elif page == "Risk checker":
             scorecol.metric("Model fraud probability",f"{result['fraud_probability']:.1%}")
             riskcol.markdown("**Risk level**<br>"+badge_risk(result["risk_level"]),unsafe_allow_html=True)
             actioncol.metric("Recommended action",result["recommended_action"])
-            successcol.metric("Payment success likelihood",f"{success['success_probability']:.1%}" if success else "Unavailable")
+            successcol.metric("Predicted payment status",success["predicted_status"].title() if success else "Unavailable")
+            st.caption(f"Payment outcome likelihood · success {success['success_probability']:.1%} / failed {success['failure_probability']:.1%} / pending {success['pending_probability']:.1%}" if success else "Payment status prediction unavailable")
             st.markdown("#### Why this was flagged")
             st.write(" · ".join(result["reasons"]))
             st.caption(f"Composite risk score {result['risk_score']:.1%} · Anomaly score {anomaly['anomaly_score']:.2f} · Prediction engine {result['model_version']} · Transaction {result['transaction_id']}")
             st.success("Saved to the transaction explorer" if result.get("transaction_id") else "Analysis complete")
 
-elif page == "Fraud desk":
-    header("Analyst workspace / 04", "Fraud alert queue.", "Investigate elevated-risk transactions, record review outcomes, and capture model feedback.")
-    status=st.selectbox("Alert queue",["All open and reviewed","open","reviewing","resolved","false_positive"])
-    alerts=api("/api/alerts"+("" if status.startswith("All") else "?status="+status),fallback=[]) or []
-    if not alerts: st.success("Queue is clear. High-risk checks will be added here for analyst review.")
+elif page == "Fraud alerts":
+    header("Monitoring / 04", "Fraud alerts.", "Review flagged payment activity and follow investigation status.")
+    status=st.selectbox("Alert status",["All","open","reviewing","resolved","false_positive"])
+    alerts=api("/api/alerts"+("" if status=="All" else "?status="+status),fallback=[]) or []
+    if not alerts: st.success("No alerts match this view.")
     else:
+        alert_rows=[{"Transaction ID":a.get("transaction_id"),"User ID":a.get("user_id"),"Amount":a.get("transaction_amount"),"Risk level":a.get("risk_level") or "Unknown","Date and time":a.get("prediction_created_at") or a.get("created_at"),"Alert status":a.get("alert_status")} for a in alerts]
         st.caption(f"{len(alerts)} alerts")
+        st.dataframe(pd.DataFrame(alert_rows),width="stretch",hide_index=True)
         for alert in alerts:
-            title=f"#{alert['alert_id']} · {alert['transaction_id']} · {alert['alert_type']} · {alert['alert_status']}"
+            title=f"{alert.get('transaction_id') or 'Monitoring alert'} · {alert.get('risk_level') or 'Risk review'} · {alert['alert_status']}"
             with st.expander(title):
                 c1,c2,c3=st.columns(3)
                 c1.metric("Amount",money(alert.get("transaction_amount")))
-                c2.write(f"**User**\n\n{alert.get('user_id') or '—'}")
-                c3.write(f"**Location**\n\n{alert.get('location') or '—'}")
-                detail=api(f"/api/transactions/{alert['transaction_id']}",fallback={}) or {}
+                c2.write(f"**User ID**\n\n{alert.get('user_id') or '—'}")
+                c3.write(f"**Date and time**\n\n{alert.get('prediction_created_at') or alert.get('created_at') or '—'}")
+                tx_id=alert.get("transaction_id")
+                detail=api(f"/api/transactions/{tx_id}",fallback={}) or {} if tx_id else {}
                 predictions=detail.get("predictions",[])
                 if predictions:
                     prediction=predictions[0]
-                    st.write(f"Composite risk score **{float(prediction.get('risk_score', prediction['fraud_probability'])):.1%}** · model probability {float(prediction['fraud_probability']):.1%} · {prediction['risk_level']} risk · {prediction['recommended_action']}")
-                    with st.form(f"review_{alert['alert_id']}"):
-                        new_status=st.selectbox("Update status",["reviewing","resolved","false_positive"],key=f"status_{alert['alert_id']}")
-                        reviewer=st.text_input("Analyst name",value="Risk analyst",key=f"analyst_{alert['alert_id']}")
-                        comment=st.text_input("Review note",key=f"comment_{alert['alert_id']}")
-                        mark_correct=st.checkbox("Model prediction was correct",key=f"correct_{alert['alert_id']}")
-                        actual=st.selectbox("Actual outcome",["fraud","legitimate"],key=f"actual_{alert['alert_id']}")
-                        if st.form_submit_button("Save investigation"):
-                            changed=api(f"/api/alerts/{alert['alert_id']}","PATCH",{"alert_status":new_status,"reviewed_by":reviewer,"review_comment":comment},fallback=None)
-                            feedback=api("/api/feedback","POST",{"prediction_id":prediction["prediction_id"],"actual_result":actual,"is_prediction_correct":mark_correct,"feedback_comment":comment},fallback=None)
-                            if changed and feedback: st.success("Review and prediction feedback saved."); st.rerun()
+                    st.write(f"Composite risk **{float(prediction.get('risk_score', prediction['fraud_probability'])):.1%}** · model probability {float(prediction['fraud_probability']):.1%} · {prediction['risk_level']} · {prediction['recommended_action']}")
+                    if profile.get("role") in {"risk_analyst","admin"}:
+                        with st.form(f"review_{alert['alert_id']}"):
+                            new_status=st.selectbox("Update status",["reviewing","resolved","false_positive"],key=f"status_{alert['alert_id']}")
+                            reviewer=st.text_input("Analyst name",value=profile.get("name","Risk analyst"),key=f"analyst_{alert['alert_id']}")
+                            comment=st.text_input("Review note",key=f"comment_{alert['alert_id']}")
+                            mark_correct=st.checkbox("Model prediction was correct",key=f"correct_{alert['alert_id']}")
+                            actual=st.selectbox("Actual outcome",["fraud","legitimate"],key=f"actual_{alert['alert_id']}")
+                            if st.form_submit_button("Save investigation"):
+                                changed=api(f"/api/alerts/{alert['alert_id']}","PATCH",{"alert_status":new_status,"reviewed_by":reviewer,"review_comment":comment},fallback=None)
+                                feedback=api("/api/feedback","POST",{"prediction_id":prediction["prediction_id"],"actual_result":actual,"is_prediction_correct":mark_correct,"feedback_comment":comment},fallback=None)
+                                if changed and feedback: st.success("Review and prediction feedback saved."); st.rerun()
 
 elif page == "Analytics":
     header("Performance insights / 05", "Understand the patterns.", "Compare channel performance, failure causes, device quality, and geographic risk.")
@@ -284,11 +300,19 @@ elif page == "Analytics":
     locations=api("/api/location-risk",fallback=[]) or []
     with d:
         st.subheader("Location-wise fraud signals")
-        if locations: st.bar_chart(pd.DataFrame(locations).set_index("location")[["fraud_count"]],color="#fa8181")
+        if locations: st.bar_chart(pd.DataFrame(locations).set_index("location")[["fraud_rate"]],color="#fa8181")
         else: st.info("No location data.")
-    st.subheader("Daily fraud trend")
+    st.divider()
     trend=api("/api/fraud-trends",fallback=[]) or []
-    if trend: st.line_chart(pd.DataFrame(trend).set_index("day")[["fraud_count","transactions"]])
+    volume_col,fraud_col=st.columns(2)
+    with volume_col:
+        st.subheader("Daily transaction volume")
+        if trend: st.bar_chart(pd.DataFrame(trend).set_index("day")[["total_amount"]],color="#76a9fa")
+        else: st.info("No daily volume data.")
+    with fraud_col:
+        st.subheader("Fraud trend")
+        if trend: st.line_chart(pd.DataFrame(trend).set_index("day")[["fraud_count"]],color="#ff7b7b")
+        else: st.info("No fraud trend data.")
 
 elif page == "Reports":
     header("Exports / 06", "Reports & downloads.", "Export the synthetic demo records and analyst alert queue for offline review.")
@@ -298,11 +322,13 @@ elif page == "Reports":
     with c1:
         st.markdown("#### Transaction report")
         st.caption(f"Up to 1,000 latest transactions · {len(transactions)} rows")
-        if transactions: st.download_button("Download transactions CSV",pd.DataFrame(transactions).to_csv(index=False),"payguard_transactions.csv","text/csv",use_container_width=True)
+        transaction_frame=pd.DataFrame(transactions) if transactions else pd.DataFrame(columns=["transaction_id","transaction_amount","payment_method","transaction_status","created_at"])
+        st.download_button("Download transactions CSV",transaction_frame.to_csv(index=False),"payguard_transactions.csv","text/csv",width="stretch")
     with c2:
         st.markdown("#### Fraud alert report")
         st.caption(f"All alert states · {len(alerts)} alerts")
-        if alerts: st.download_button("Download alerts CSV",pd.DataFrame(alerts).to_csv(index=False),"payguard_alerts.csv","text/csv",use_container_width=True)
+        alert_frame=pd.DataFrame(alerts) if alerts else pd.DataFrame(columns=["alert_id","transaction_id","user_id","transaction_amount","risk_level","created_at","alert_status"])
+        st.download_button("Download alerts CSV",alert_frame.to_csv(index=False),"payguard_alerts.csv","text/csv",width="stretch")
     pdf = api("/api/reports/summary.pdf", fallback=None, timeout=20)
     if isinstance(pdf, bytes): st.download_button("Download merchant summary PDF",pdf,"payguard_summary.pdf","application/pdf")
     st.caption("Reports contain simulated educational records only.")
@@ -346,14 +372,14 @@ elif page == "Settings":
         job=api("/api/admin/models/train","POST",{"model_name":chosen_model,"records":row_count},fallback=None,timeout=20)
         if job: st.success(f"Training queued · job {job['job_id']}")
     jobs=api("/api/admin/models/jobs",fallback=[]) or []
-    if jobs: st.dataframe(pd.DataFrame(jobs),use_container_width=True,hide_index=True)
+    if jobs: st.dataframe(pd.DataFrame(jobs),width="stretch",hide_index=True)
 
 elif page == "User management":
     header("Administration / 08", "Workspace access.", "Create demo users, manage account availability, and assign merchant or analyst roles.")
     users = api("/api/users", fallback=[]) or []
     if users:
         display = pd.DataFrame(users).rename(columns={"user_id":"ID", "name":"Name", "email":"Email", "role":"Role", "is_active":"Active", "created_at":"Created"})
-        st.dataframe(display, use_container_width=True, hide_index=True)
+        st.dataframe(display, width="stretch", hide_index=True)
     with st.expander("Create a workspace user", expanded=False):
         with st.form("create_user"):
             full_name = st.text_input("Full name")
@@ -372,3 +398,18 @@ elif page == "User management":
             if st.button(action_label):
                 updated = api(f"/api/users/{selected_user['user_id']}", "PATCH", {"is_active":target_active}, fallback=None)
                 if updated: st.success("Account status updated."); st.rerun()
+    st.divider()
+    st.markdown("#### Password reset requests")
+    reset_requests=api("/api/admin/password-reset-requests",fallback=[]) or []
+    if reset_requests:
+        st.dataframe(pd.DataFrame(reset_requests),width="stretch",hide_index=True)
+        pending=[item for item in reset_requests if item["status"]=="pending" and item.get("name")]
+        if pending:
+            selected_reset=st.selectbox("Pending request",pending,format_func=lambda item:f"{item['email']} · request #{item['reset_id']}")
+            with st.form("resolve_reset"):
+                temporary_password=st.text_input("Temporary password for account holder",type="password",help="Use a unique 10+ character temporary password, then share it with the verified user out-of-band.")
+                resolve=st.form_submit_button("Reset password")
+            if resolve:
+                result=api(f"/api/admin/password-reset-requests/{selected_reset['reset_id']}/resolve","POST",{"temporary_password":temporary_password},fallback=None)
+                if result: st.success("Password reset. Share the temporary password with the verified user through a trusted channel."); st.rerun()
+    else: st.caption("No reset requests.")

@@ -29,7 +29,9 @@ def test_predict_fraud_contract():
 def test_success_prediction_contract():
     response=client.post("/api/predict-payment-status",json={"transaction_amount":900,"payment_method":"UPI"})
     assert response.status_code==200
-    assert response.json()["predicted_status"] in {"successful","failed"}
+    result=response.json()
+    assert result["predicted_status"] in {"successful","failed","pending"}
+    assert abs(sum(result["status_probabilities"].values())-1) < .001
 
 def test_prediction_is_saved_as_investigable_transaction():
     response=client.post("/api/predict-fraud",json={"transaction_amount":75000,"is_new_device":True,"is_new_location":True,"previous_failed_count":5,"ip_risk_score":0.9})
@@ -38,6 +40,8 @@ def test_prediction_is_saved_as_investigable_transaction():
     detail=client.get(f"/api/transactions/{transaction_id}")
     assert detail.status_code==200
     assert detail.json()["predictions"]
+    alert=next((item for item in client.get("/api/alerts").json() if item["transaction_id"]==transaction_id),None)
+    assert alert and alert["risk_level"]=="High" and alert["prediction_created_at"]
     assert client.get("/api/reports/transactions.csv").headers["content-type"].startswith("text/csv")
     pdf=client.get("/api/reports/summary.pdf")
     assert pdf.status_code==200 and pdf.content.startswith(b"%PDF")
@@ -61,7 +65,8 @@ def test_analytics_dimensions():
 def test_auth_and_role_access():
     assert public.get("/api/dashboard-summary").status_code==401
     assert merchant.get("/api/dashboard-summary").status_code==200
-    assert merchant.get("/api/alerts").status_code==403
+    assert merchant.get("/api/alerts").status_code==200
+    assert merchant.patch("/api/alerts/1",json={"alert_status":"resolved"}).status_code==403
     assert client.get("/api/alerts").status_code==200
     assert admin.get("/api/users").status_code==200
     assert client.get("/api/users").status_code==403
@@ -78,3 +83,15 @@ def test_register_and_token_logout():
     assert session.get("/api/auth/me").status_code==200
     assert session.post("/api/auth/logout").status_code==200
     assert session.get("/api/auth/me").status_code==401
+
+def test_password_reset_support_workflow():
+    email=f"reset-{uuid.uuid4().hex}@example.test"
+    assert public.post("/api/auth/register",json={"name":"Reset user","email":email,"password":"before-reset-pass"}).status_code==201
+    request=public.post("/api/auth/password-reset/request",json={"email":email})
+    assert request.status_code==200 and "administrator" in request.json()["message"]
+    requests=admin.get("/api/admin/password-reset-requests").json()
+    item=next(row for row in requests if row["email"]==email)
+    resolved=admin.post(f"/api/admin/password-reset-requests/{item['reset_id']}/resolve",json={"temporary_password":"after-reset-pass"})
+    assert resolved.status_code==200
+    assert public.post("/api/auth/login",json={"email":email,"password":"before-reset-pass"}).status_code==401
+    assert public.post("/api/auth/login",json={"email":email,"password":"after-reset-pass"}).status_code==200

@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: payguard-ai-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: PAYGUARD_SECRET_KEY
+        generateValue: true
+      - key: PAYGUARD_DB_PATH
+        value: /tmp/payguard.db
+      - key: PAYGUARD_MODEL_DIR
+        value: /tmp/payguard-models

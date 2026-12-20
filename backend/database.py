@@ -1,8 +1,9 @@
 """SQLite persistence for demo transactions, predictions, and review alerts."""
+import os
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parents[1] / "data" / "payguard.db"
+DB_PATH = Path(os.getenv("PAYGUARD_DB_PATH", str(Path(__file__).resolve().parents[1] / "data" / "payguard.db")))
 
 def connect():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -13,6 +14,11 @@ def connect():
 def initialize():
     with connect() as db:
         db.executescript("""
+        CREATE TABLE IF NOT EXISTS password_reset_requests (
+          reset_id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, user_id INTEGER,
+          status TEXT NOT NULL DEFAULT 'pending', created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+          resolved_at TEXT DEFAULT '', resolved_by TEXT DEFAULT ''
+        );
         CREATE TABLE IF NOT EXISTS users (
           user_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
           password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'merchant',

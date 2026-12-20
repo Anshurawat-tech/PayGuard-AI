@@ -63,10 +63,11 @@ The generator writes `data/raw_transactions.csv`. Model artifacts are saved unde
 
 ## API overview
 
-All `/api/*` routes require a bearer access token except `GET /api/health`, `POST /api/auth/login`, and `POST /api/auth/register`. Merchant accounts may access payment analytics and predictions; risk analysts can review alerts/feedback; admins can manage users, risk thresholds, and model training.
+All `/api/*` routes require a bearer access token except `GET /api/health`, `POST /api/auth/login`, `POST /api/auth/register`, and `POST /api/auth/password-reset/request`. Merchants can view alerts; risk analysts can investigate alerts and submit feedback; admins can manage users, resolve password-reset requests, change risk thresholds, and train models. The demo reset flow is admin-assisted: no email delivery is configured, so administrators verify the requester and share a temporary password out-of-band.
 
-- `POST /api/auth/login`, `POST /api/auth/register`, `GET /api/auth/me`, `POST /api/auth/logout`
+- `POST /api/auth/login`, `POST /api/auth/register`, `POST /api/auth/password-reset/request`, `GET /api/auth/me`, `POST /api/auth/logout`
 - `GET /api/users`, `POST /api/users`, `PATCH /api/users/{user_id}` (admin)
+- `GET /api/admin/password-reset-requests`, `POST /api/admin/password-reset-requests/{reset_id}/resolve` (admin)
 - `GET /api/admin/models`, `POST /api/admin/models/train`, `GET /api/admin/models/jobs` (admin)
 - `GET /api/health`
 - `POST /api/predict-fraud`
